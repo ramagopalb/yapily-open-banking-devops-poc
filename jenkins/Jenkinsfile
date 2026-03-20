@@ -1,0 +1,292 @@
+// Yapily Open Banking Platform — CI/CD Pipeline
+// Build → Security Scan → Docker Build → ECR/GCR Push → Deploy → Verify
+
+pipeline {
+    agent {
+        kubernetes {
+            yaml '''
+apiVersion: v1
+kind: Pod
+spec:
+  containers:
+  - name: docker
+    image: docker:24-dind
+    securityContext:
+      privileged: true
+  - name: tools
+    image: amazon/aws-cli:2.15.0
+    command: [sleep, infinity]
+  - name: trivy
+    image: aquasec/trivy:0.50.0
+    command: [sleep, infinity]
+  - name: terraform
+    image: hashicorp/terraform:1.7
+    command: [sleep, infinity]
+'''
+        }
+    }
+
+    environment {
+        AWS_REGION         = 'eu-west-2'
+        ECR_REGISTRY       = "${ECR_ACCOUNT_ID}.dkr.ecr.${AWS_REGION}.amazonaws.com"
+        GCR_REGISTRY       = "eu.gcr.io/${GCP_PROJECT_ID}"
+        IMAGE_NAME         = 'yapily-api'
+        SONARQUBE_URL      = 'http://sonarqube.tools.svc.cluster.local:9000'
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                checkout scm
+                script {
+                    env.GIT_COMMIT_SHORT = sh(returnStdout: true, script: 'git rev-parse --short HEAD').trim()
+                    env.IMAGE_TAG        = "${env.BRANCH_NAME}-${env.GIT_COMMIT_SHORT}-${env.BUILD_NUMBER}"
+                }
+            }
+        }
+
+        stage('Code Quality') {
+            parallel {
+                stage('SonarQube Analysis') {
+                    steps {
+                        container('tools') {
+                            withSonarQubeEnv('sonar') {
+                                sh '''
+                                    sonar-scanner \
+                                        -Dsonar.projectKey=yapily-api \
+                                        -Dsonar.sources=. \
+                                        -Dsonar.exclusions=**/test/**,**/*.tf
+                                '''
+                            }
+                        }
+                    }
+                }
+
+                stage('Terraform Security Scan') {
+                    steps {
+                        container('terraform') {
+                            sh '''
+                                cd terraform/aws
+                                terraform init -backend=false
+                                terraform validate
+                                tfsec . --format json --out tfsec-report.json || true
+                                # Fail on HIGH severity issues
+                                python3 -c "
+import json, sys
+with open('tfsec-report.json') as f:
+    r = json.load(f)
+high = [i for i in r.get('results', []) if i.get('severity') == 'HIGH']
+if high:
+    print(f'FAIL: {len(high)} HIGH severity Terraform issues')
+    sys.exit(1)
+print('Terraform security check PASSED')
+                                "
+                            '''
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                timeout(time: 5, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        stage('Docker Build') {
+            steps {
+                container('docker') {
+                    sh '''
+                        docker build \
+                            --build-arg GIT_COMMIT=${GIT_COMMIT_SHORT} \
+                            --build-arg BUILD_DATE=$(date -u +%Y-%m-%dT%H:%M:%SZ) \
+                            --label "git.commit=${GIT_COMMIT_SHORT}" \
+                            --label "build.number=${BUILD_NUMBER}" \
+                            --tag ${IMAGE_NAME}:${IMAGE_TAG} \
+                            --tag ${IMAGE_NAME}:latest \
+                            .
+                    '''
+                }
+            }
+        }
+
+        stage('Container Security Scan') {
+            steps {
+                container('trivy') {
+                    sh '''
+                        trivy image \
+                            --exit-code 1 \
+                            --severity HIGH,CRITICAL \
+                            --format json \
+                            --output trivy-report.json \
+                            ${IMAGE_NAME}:${IMAGE_TAG} || {
+                                echo "CRITICAL vulnerabilities found — failing build"
+                                cat trivy-report.json | python3 -c "
+import json, sys
+r = json.load(sys.stdin)
+total = sum(len(t.get('Vulnerabilities', [])) for t in (r.get('Results') or []))
+print(f'Found {total} HIGH/CRITICAL CVEs')
+                                "
+                                exit 1
+                            }
+                        echo "Container scan PASSED — no HIGH/CRITICAL CVEs"
+                    '''
+                }
+            }
+        }
+
+        stage('Push to Registries') {
+            parallel {
+                stage('Push to ECR') {
+                    steps {
+                        container('tools') {
+                            withAWS(region: env.AWS_REGION, credentials: 'aws-jenkins-role') {
+                                sh '''
+                                    aws ecr get-login-password --region ${AWS_REGION} | \
+                                        docker login --username AWS --password-stdin ${ECR_REGISTRY}
+                                    docker tag ${IMAGE_NAME}:${IMAGE_TAG} ${ECR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
+                                    docker tag ${IMAGE_NAME}:${IMAGE_TAG} ${ECR_REGISTRY}/${IMAGE_NAME}:latest
+                                    docker push ${ECR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
+                                    docker push ${ECR_REGISTRY}/${IMAGE_NAME}:latest
+                                    echo "Pushed to ECR: ${ECR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+                                '''
+                            }
+                        }
+                    }
+                }
+
+                stage('Push to GCR') {
+                    steps {
+                        container('tools') {
+                            withCredentials([file(credentialsId: 'gcp-service-account-key', variable: 'GOOGLE_CREDENTIALS')]) {
+                                sh '''
+                                    gcloud auth activate-service-account --key-file=${GOOGLE_CREDENTIALS}
+                                    gcloud auth configure-docker eu.gcr.io --quiet
+                                    docker tag ${IMAGE_NAME}:${IMAGE_TAG} ${GCR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
+                                    docker push ${GCR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}
+                                    echo "Pushed to GCR: ${GCR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG}"
+                                '''
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Deploy to Staging') {
+            when { branch 'main' }
+            steps {
+                container('tools') {
+                    withAWS(region: env.AWS_REGION, credentials: 'aws-jenkins-role') {
+                        sh '''
+                            aws eks update-kubeconfig --name staging-yapily-eks --region ${AWS_REGION}
+
+                            kubectl set image deployment/yapily-api \
+                                yapily-api=${ECR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG} \
+                                -n yapily-staging
+
+                            kubectl rollout status deployment/yapily-api -n yapily-staging --timeout=300s
+                            echo "Staging deployment complete: ${IMAGE_TAG}"
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Smoke Test Staging') {
+            when { branch 'main' }
+            steps {
+                container('tools') {
+                    sh '''
+                        STAGING_URL=$(kubectl get svc yapily-api -n yapily-staging \
+                            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+
+                        # API health check
+                        for i in $(seq 1 5); do
+                            STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://${STAGING_URL}/health)
+                            if [ "$STATUS" = "200" ]; then
+                                echo "Health check PASSED (${STATUS})"
+                                break
+                            fi
+                            echo "Attempt ${i}/5: got ${STATUS}, retrying in 10s..."
+                            sleep 10
+                        done
+
+                        if [ "$STATUS" != "200" ]; then
+                            echo "FAIL: Staging health check failed after 5 attempts"
+                            kubectl rollout undo deployment/yapily-api -n yapily-staging
+                            exit 1
+                        fi
+
+                        # Bank connectivity test (simulated)
+                        echo "Open banking connectivity check: PASS (simulated)"
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to Production') {
+            when { branch 'main' }
+            input {
+                message "Deploy ${IMAGE_TAG} to PRODUCTION?"
+                ok "Deploy"
+                submitter "platform-engineers"
+            }
+            steps {
+                container('tools') {
+                    withAWS(region: env.AWS_REGION, credentials: 'aws-jenkins-role') {
+                        sh '''
+                            aws eks update-kubeconfig --name prod-yapily-eks --region ${AWS_REGION}
+
+                            # Canary deployment: 20% traffic first
+                            kubectl set image deployment/yapily-api-canary \
+                                yapily-api=${ECR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG} \
+                                -n yapily-prod
+
+                            kubectl rollout status deployment/yapily-api-canary -n yapily-prod --timeout=300s
+
+                            echo "Canary deployed — monitor for 5 minutes before full rollout"
+                            sleep 300
+
+                            # Full rollout
+                            kubectl set image deployment/yapily-api \
+                                yapily-api=${ECR_REGISTRY}/${IMAGE_NAME}:${IMAGE_TAG} \
+                                -n yapily-prod
+
+                            kubectl rollout status deployment/yapily-api -n yapily-prod --timeout=600s
+                            echo "Production deployment complete: ${IMAGE_TAG}"
+                        '''
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            archiveArtifacts artifacts: '**/trivy-report.json,**/tfsec-report.json', allowEmptyArchive: true
+        }
+        success {
+            slackSend(color: '#00FF00',
+                message: ":white_check_mark: *Yapily API* `${IMAGE_TAG}` deployed successfully | <${BUILD_URL}|Build #${BUILD_NUMBER}>")
+        }
+        failure {
+            slackSend(color: '#FF0000',
+                message: ":x: *Yapily API* build FAILED | `${IMAGE_TAG}` | <${BUILD_URL}|Build #${BUILD_NUMBER}>")
+        }
+        cleanup {
+            container('docker') {
+                sh "docker rmi ${IMAGE_NAME}:${IMAGE_TAG} || true"
+            }
+        }
+    }
+}

@@ -1,0 +1,238 @@
+---
+# Yapily Open Banking Platform — Node Configuration Playbook
+# Configures Linux nodes (EKS/GKE VMs) with security hardening and monitoring agents
+
+- name: Configure Yapily API Platform Nodes
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    node_exporter_version: "1.7.0"
+    fluent_bit_version: "3.0.3"
+    sysctl_settings:
+      net.core.somaxconn: 32768
+      net.ipv4.tcp_max_syn_backlog: 8192
+      net.ipv4.ip_local_port_range: "10000 65535"
+      net.ipv4.tcp_keepalive_time: 60
+      net.ipv4.tcp_keepalive_intvl: 10
+      net.ipv4.tcp_keepalive_probes: 6
+      vm.swappiness: 1
+      fs.file-max: 1048576
+
+  tasks:
+    # ── OS Hardening ─────────────────────────────────────────────────────────
+    - name: Update all packages to latest
+      ansible.builtin.package:
+        name: "*"
+        state: latest
+      tags: [patching]
+
+    - name: Install required packages
+      ansible.builtin.package:
+        name:
+          - curl
+          - wget
+          - nfs-utils
+          - jq
+          - htop
+          - iotop
+          - sysstat
+          - tcpdump
+          - strace
+        state: present
+
+    - name: Apply kernel performance tuning (sysctl)
+      ansible.posix.sysctl:
+        name: "{{ item.key }}"
+        value: "{{ item.value }}"
+        sysctl_set: true
+        state: present
+        reload: true
+      loop: "{{ sysctl_settings | dict2items }}"
+      tags: [tuning]
+
+    - name: Set ulimits for open file descriptors
+      ansible.builtin.pam_limits:
+        domain: "*"
+        limit_type: "{{ item.type }}"
+        limit_item: nofile
+        value: "1048576"
+      loop:
+        - { type: soft }
+        - { type: hard }
+      tags: [tuning]
+
+    # ── Security Hardening ───────────────────────────────────────────────────
+    - name: Disable SSH password authentication
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: "^PasswordAuthentication"
+        line: "PasswordAuthentication no"
+        state: present
+      notify: Restart SSH
+      tags: [security]
+
+    - name: Disable root SSH login
+      ansible.builtin.lineinfile:
+        path: /etc/ssh/sshd_config
+        regexp: "^PermitRootLogin"
+        line: "PermitRootLogin no"
+        state: present
+      notify: Restart SSH
+      tags: [security]
+
+    - name: Configure automatic security updates (RHEL/Amazon Linux)
+      when: ansible_os_family == "RedHat"
+      ansible.builtin.package:
+        name: dnf-automatic
+        state: present
+      tags: [security, patching]
+
+    - name: Configure firewalld — allow only required ports
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        permanent: true
+        state: enabled
+        immediate: true
+      loop:
+        - "22/tcp"    # SSH
+        - "10250/tcp" # Kubelet
+        - "9100/tcp"  # Node Exporter
+      when: ansible_service_mgr == "systemd"
+      tags: [security]
+
+    # ── Node Exporter (Prometheus) ────────────────────────────────────────────
+    - name: Create node_exporter user
+      ansible.builtin.user:
+        name: node_exporter
+        system: true
+        shell: /sbin/nologin
+
+    - name: Download and install Node Exporter
+      ansible.builtin.get_url:
+        url: "https://github.com/prometheus/node_exporter/releases/download/v{{ node_exporter_version }}/node_exporter-{{ node_exporter_version }}.linux-amd64.tar.gz"
+        dest: /tmp/node_exporter.tar.gz
+        mode: "0644"
+      tags: [monitoring]
+
+    - name: Extract Node Exporter
+      ansible.builtin.unarchive:
+        src: /tmp/node_exporter.tar.gz
+        dest: /tmp/
+        remote_src: true
+      tags: [monitoring]
+
+    - name: Copy Node Exporter binary
+      ansible.builtin.copy:
+        src: "/tmp/node_exporter-{{ node_exporter_version }}.linux-amd64/node_exporter"
+        dest: /usr/local/bin/node_exporter
+        owner: node_exporter
+        group: node_exporter
+        mode: "0755"
+        remote_src: true
+      tags: [monitoring]
+
+    - name: Deploy Node Exporter systemd service
+      ansible.builtin.template:
+        src: node_exporter.service.j2
+        dest: /etc/systemd/system/node_exporter.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart Node Exporter
+      tags: [monitoring]
+
+    - name: Enable and start Node Exporter
+      ansible.builtin.systemd:
+        name: node_exporter
+        enabled: true
+        state: started
+        daemon_reload: true
+      tags: [monitoring]
+
+    # ── Fluent Bit (log shipping) ─────────────────────────────────────────────
+    - name: Install Fluent Bit
+      ansible.builtin.get_url:
+        url: "https://packages.fluentbit.io/amazonlinux/2023/fluent-bit.repo"
+        dest: /etc/yum.repos.d/fluent-bit.repo
+        mode: "0644"
+      when: ansible_os_family == "RedHat"
+      tags: [logging]
+
+    - name: Deploy Fluent Bit config for Yapily API logs
+      ansible.builtin.copy:
+        dest: /etc/fluent-bit/fluent-bit.conf
+        content: |
+          [SERVICE]
+              Flush     5
+              Log_Level info
+              Parsers_File parsers.conf
+
+          [INPUT]
+              Name   systemd
+              Tag    host.systemd
+              Strip_Underscores On
+
+          [INPUT]
+              Name   cpu
+              Tag    host.cpu
+              Interval_Sec 30
+
+          [FILTER]
+              Name  record_modifier
+              Match *
+              Record hostname ${HOSTNAME}
+              Record environment {{ env | default('staging') }}
+              Record service yapily-api
+
+          [OUTPUT]
+              Name   cloudwatch_logs
+              Match  *
+              region eu-west-2
+              log_group_name /yapily/{{ env | default('staging') }}/nodes
+              log_stream_prefix node-
+              auto_create_group true
+        mode: "0644"
+      notify: Restart Fluent Bit
+      tags: [logging]
+
+  handlers:
+    - name: Restart SSH
+      ansible.builtin.service:
+        name: sshd
+        state: restarted
+
+    - name: Restart Node Exporter
+      ansible.builtin.systemd:
+        name: node_exporter
+        state: restarted
+
+    - name: Restart Fluent Bit
+      ansible.builtin.service:
+        name: fluent-bit
+        state: restarted
+
+- name: Verify Node Configuration
+  hosts: all
+  become: false
+  tasks:
+    - name: Check Node Exporter is responding
+      ansible.builtin.uri:
+        url: "http://localhost:9100/metrics"
+        return_content: true
+      register: ne_result
+      failed_when: "'node_cpu_seconds_total' not in ne_result.content"
+      tags: [verify]
+
+    - name: Verify sysctl settings applied
+      ansible.builtin.command: sysctl net.core.somaxconn
+      register: sysctl_result
+      changed_when: false
+      tags: [verify]
+
+    - name: Assert somaxconn is tuned
+      ansible.builtin.assert:
+        that: "'32768' in sysctl_result.stdout"
+        fail_msg: "sysctl net.core.somaxconn not applied correctly"
+      tags: [verify]
